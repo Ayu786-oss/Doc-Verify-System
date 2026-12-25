@@ -49,10 +49,25 @@ class DocPayload(BaseModel):
 
 @app.get("/")
 def home():
-    return {"status": "Authority-Grade Forensic Engine v9.0 Live"}
+    return {"status": "Authority-Grade Forensic Engine v10.0 Live"}
 
 def compute_sha256(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()
+
+def decode_qr_codes(image_bytes: bytes):
+    """OpenCV se image ke andar maujood QR codes decode karta hai."""
+    results = []
+    try:
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is not None:
+            detector = cv2.QRCodeDetector()
+            data, _, _ = detector.detectAndDecode(img)
+            if data:
+                results.append(data[:120])
+    except Exception:
+        pass
+    return results
 
 def generate_ela_heatmap(image_bytes: bytes):
     try:
@@ -148,7 +163,6 @@ def audit_image_layers(image_bytes: bytes, mode: str):
     is_analog_or_stripped = False
     raw_low = image_bytes.decode('latin1', errors='ignore').lower()
 
-    # Layer 1: Hard Editing Tool Signatures
     for tool in HARD_EDIT_BLACKLIST:
         if tool in raw_low:
             flags.append(f"Confirmed Editor Signature: '{tool.upper()}' found in file binary.")
@@ -166,12 +180,16 @@ def audit_image_layers(image_bytes: bytes, mode: str):
                 risk += 75
                 break
 
+    # QR Code Check
+    qr_data = decode_qr_codes(image_bytes)
+    if qr_data:
+        notes.append(f"QR Code Decoded: {qr_data[0]}")
+
     try:
         pil_img = Image.open(io.BytesIO(image_bytes))
         w, h = pil_img.size
         exif = pil_img.getexif()
 
-        # Layer 2: Screenshot / Stripped Metadata (DOES NOT auto-mark as FAKE)
         if not exif or len(exif) == 0:
             is_analog_or_stripped = True
             notes.append("Metadata/EXIF stripped (typical for screenshots, WhatsApp forwards, or AI exports).")
@@ -188,7 +206,6 @@ def audit_image_layers(image_bytes: bytes, mode: str):
             notes.append(f"Standard AI Generation Resolution detected ({w}x{h}px).")
             risk += 18
 
-        # Layer 3: Multi-Scale ELA (16x16 fine grid for digit/text edits)
         rgb = pil_img.convert("RGB")
         buf = io.BytesIO()
         rgb.save(buf, "JPEG", quality=90)
@@ -205,7 +222,6 @@ def audit_image_layers(image_bytes: bytes, mode: str):
                 flags.append("Localized ELA Spike: Specific text/digit area re-compressed separately (Check Heatmap).")
                 risk += 50
 
-        # Layer 4: OpenCV Noise & Texture (Whiteout patch or AI smoothing)
         cv_img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
         if cv_img is not None:
             if mode == "ai_photo":
@@ -253,6 +269,10 @@ def audit_pdf_layers(file_bytes: bytes, password: str, mode: str):
         if not doc.authenticate(password):
             return {"is_encrypted": True, "wrong_password": True}
 
+    producer = ((doc.metadata or {}).get("producer") or "").lower()
+    if "skia/pdf" in producer or "chrome" in producer:
+        notes.append("Browser 'Print to PDF' detected (Skia/Chrome). Normal for web statements, verify source if needed.")
+
     eof_count = file_bytes.count(b"%%EOF")
     if eof_count == 2:
         notes.append("Single incremental save (common for digitally signed or linearized bank PDFs).")
@@ -262,18 +282,39 @@ def audit_pdf_layers(file_bytes: bytes, password: str, mode: str):
         risk += 35
 
     text_all, img_cnt, fonts = "", 0, []
+    white_box_pages = []
+
     for pno in range(len(doc)):
         p = doc.load_page(pno)
         text_all += p.get_text() + " "
         img_cnt += len(p.get_images())
         fonts.extend([f[3] for f in p.get_fonts()])
 
+        # Overlay Annotations
         annots = list(p.annots() or [])
         susp = [a for a in annots if a.type[0] in [2, 3, 4, 5, 13]]
         if susp:
             flags.append(f"Page {pno+1}: Text/Shape Overlay annotation detected ({len(susp)} object(s)).")
             risk += 45
 
+        # White-box / Redaction Cover Detection (solid white filled rectangles)
+        try:
+            drawings = p.get_drawings()
+            white_rects = 0
+            for d in drawings:
+                fill = d.get("fill")
+                rect = d.get("rect")
+                if fill and rect and len(fill) == 3:
+                    # Pure white/near-white fill covering a small text-sized box
+                    if fill[0] > 0.96 and fill[1] > 0.96 and fill[2] > 0.96:
+                        if 8 < rect.height < 40 and 15 < rect.width < 250:
+                            white_rects += 1
+            if white_rects >= 3:
+                white_box_pages.append(pno + 1)
+        except Exception:
+            pass
+
+        # Text Overwrite Detection
         words = p.get_text("words")
         for i in range(len(words) - 1):
             w1, w2 = words[i], words[i+1]
@@ -281,6 +322,10 @@ def audit_pdf_layers(file_bytes: bytes, password: str, mode: str):
                 flags.append(f"Page {pno+1}: Severe text overwrite between '{w1[4]}' and '{w2[4]}'.")
                 risk += 45
                 break
+
+    if white_box_pages:
+        flags.append(f"White-Box Cover Alert: Small white masking rectangle(s) detected on page(s) {white_box_pages[:5]}.")
+        risk += 40
 
     is_analog = len(text_all.strip()) < 30 and img_cnt >= 1
     if is_analog:
@@ -330,7 +375,11 @@ def verify_document(payload: DocPayload):
         forensics["page_count"] = len(doc)
         forensics["unique_fonts"] = ", ".join(list(set(res["fonts"]))[:3]) or "Native Fonts"
         if len(doc) > 0:
-            heatmap_b64 = generate_ela_heatmap(doc.load_page(0).get_pixmap(dpi=130).tobytes("jpeg"))
+            p0_bytes = doc.load_page(0).get_pixmap(dpi=130).tobytes("jpeg")
+            heatmap_b64 = generate_ela_heatmap(p0_bytes)
+            qr = decode_qr_codes(p0_bytes)
+            if qr:
+                notes.append(f"QR Code Decoded (Page 1): {qr[0]}")
     else:
         flags, notes, risk, is_analog = audit_image_layers(file_bytes, payload.mode)
         origin = extract_origin(file_bytes, False)
@@ -344,7 +393,6 @@ def verify_document(payload: DocPayload):
             "identifier": "Multi-Layer Pixel Scan"
         }
 
-    # 4-TIER VERDICT (Zero False "Fake" on Clean Scans/Screenshots)
     if risk >= 65:
         tier = "HIGH_RISK"
         verdict = "HIGH RISK — STRONG TAMPERING / AI EVIDENCE"
