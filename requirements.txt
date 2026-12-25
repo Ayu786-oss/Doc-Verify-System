@@ -5,3 +5,4 @@ pillow
 pydantic
 numpy
 opencv-python-headless
+requests

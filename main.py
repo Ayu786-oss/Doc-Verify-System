@@ -3,6 +3,7 @@ import hashlib
 import io
 import re
 import fitz  # PyMuPDF
+import requests
 from fastapi import FastAPI
 from pydantic import BaseModel
 from PIL import Image, ImageChops, ExifTags
@@ -49,20 +50,121 @@ class DocPayload(BaseModel):
 
 @app.get("/")
 def home():
-    return {"status": "Authority-Grade Forensic Engine v10.0 Live"}
+    return {"status": "Authority-Grade Forensic Engine v11.0 Live"}
 
 def compute_sha256(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()
 
+def verify_ifsc_live(ifsc_code: str):
+    """Razorpay free public API se IFSC cross-verify karta hai."""
+    try:
+        r = requests.get(f"https://ifsc.razorpay.com/{ifsc_code}", timeout=4)
+        if r.status_code == 200:
+            d = r.json()
+            return {"valid": True, "bank": d.get("BANK"), "branch": d.get("BRANCH"), "city": d.get("CITY")}
+        elif r.status_code == 404:
+            return {"valid": False, "error": f"IFSC '{ifsc_code}' RBI/Razorpay directory me nahi mila."}
+    except Exception:
+        pass
+    return {"valid": None}
+
+def detect_clone_stamp_orb(image_bytes: bytes):
+    """OpenCV ORB feature matching se copy-paste signatures/stamps check karta hai."""
+    try:
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return False, 0
+        h, w = img.shape
+        if max(h, w) > 900:
+            scale = 900 / max(h, w)
+            img = cv2.resize(img, (int(w * scale), int(h * scale)))
+
+        orb = cv2.ORB_create(nfeatures=600)
+        kp, des = orb.detectAndCompute(img, None)
+        if des is None or len(kp) < 20:
+            return False, 0
+
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        matches = bf.knnMatch(des, des, k=3)
+        suspicious_pairs = 0
+        for m_list in matches:
+            for m in m_list:
+                if m.queryIdx == m.trainIdx:
+                    continue
+                if m.distance < 18:
+                    p1 = np.array(kp[m.queryIdx].pt)
+                    p2 = np.array(kp[m.trainIdx].pt)
+                    dist = np.linalg.norm(p1 - p2)
+                    # Alag-alag jagah par identical feature clusters (possible cloned sign/stamp)
+                    if dist > 65:
+                        suspicious_pairs += 1
+        if suspicious_pairs >= 18:
+            return True, suspicious_pairs
+    except Exception:
+        pass
+    return False, 0
+
+def _parse_amt(val):
+    if not val:
+        return None
+    s = re.sub(r'[^\d.\-]', '', str(val).replace(',', ''))
+    if not s or s in ['.', '-']:
+        return None
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+def audit_bank_math(doc):
+    """PyMuPDF find_tables() se Debit/Credit/Balance ledger reconciliation."""
+    mismatches = []
+    checked_rows = 0
+    try:
+        for pno in range(min(len(doc), 5)):  # RAM safe: max 5 pages
+            page = doc.load_page(pno)
+            tables = page.find_tables()
+            if not tables or not tables.tables:
+                continue
+            for tbl in tables.tables:
+                rows = tbl.extract()
+                if not rows or len(rows) < 2:
+                    continue
+                prev_bal = None
+                for r_idx, row in enumerate(rows):
+                    nums = []
+                    for cell in row[-3:]:  # Typically Debit, Credit, Balance
+                        v = _parse_amt(cell)
+                        if v is not None:
+                            nums.append(v)
+                    if len(nums) >= 2:
+                        curr_bal = nums[-1]
+                        if prev_bal is not None:
+                            delta = nums[-2] if len(nums) == 2 else (nums[-2] - nums[-3] if len(nums) >= 3 else 0)
+                            # Try both debit and credit possibilities
+                            diff_add = abs((prev_bal + abs(nums[-2])) - curr_bal)
+                            diff_sub = abs((prev_bal - abs(nums[-2])) - curr_bal)
+                            if min(diff_add, diff_sub) > 1.5:
+                                if len(nums) >= 3:
+                                    d_c = abs((prev_bal + nums[-2] - nums[-3]) - curr_bal)
+                                    d_d = abs((prev_bal - nums[-2] + nums[-3]) - curr_bal)
+                                    if min(d_c, d_d) > 1.5:
+                                        mismatches.append(f"Page {pno+1}, Row {r_idx+1}: Balance mismatch (Prev: {prev_bal:.2f}, Curr: {curr_bal:.2f})")
+                                else:
+                                    mismatches.append(f"Page {pno+1}, Row {r_idx+1}: Balance mismatch (Prev: {prev_bal:.2f}, Curr: {curr_bal:.2f})")
+                            checked_rows += 1
+                        prev_bal = curr_bal
+    except Exception:
+        pass
+    return mismatches[:4], checked_rows
+
 def decode_qr_codes(image_bytes: bytes):
-    """OpenCV se image ke andar maujood QR codes decode karta hai."""
     results = []
     try:
         nparr = np.frombuffer(image_bytes, np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         if img is not None:
-            detector = cv2.QRCodeDetector()
-            data, _, _ = detector.detectAndDecode(img)
+            data, _, _ = cv2.QRCodeDetector().detectAndDecode(img)
             if data:
                 results.append(data[:120])
     except Exception:
@@ -180,10 +282,15 @@ def audit_image_layers(image_bytes: bytes, mode: str):
                 risk += 75
                 break
 
-    # QR Code Check
     qr_data = decode_qr_codes(image_bytes)
     if qr_data:
         notes.append(f"QR Code Decoded: {qr_data[0]}")
+
+    # ORB Clone-Stamp / Copy-Paste Check
+    is_cloned, clone_pairs = detect_clone_stamp_orb(image_bytes)
+    if is_cloned and mode != "screenshot":
+        notes.append(f"ORB Clone Detection: {clone_pairs} identical repeating feature clusters detected (check stamps/signatures manually).")
+        risk += 20
 
     try:
         pil_img = Image.open(io.BytesIO(image_bytes))
@@ -290,22 +397,18 @@ def audit_pdf_layers(file_bytes: bytes, password: str, mode: str):
         img_cnt += len(p.get_images())
         fonts.extend([f[3] for f in p.get_fonts()])
 
-        # Overlay Annotations
         annots = list(p.annots() or [])
         susp = [a for a in annots if a.type[0] in [2, 3, 4, 5, 13]]
         if susp:
             flags.append(f"Page {pno+1}: Text/Shape Overlay annotation detected ({len(susp)} object(s)).")
             risk += 45
 
-        # White-box / Redaction Cover Detection (solid white filled rectangles)
         try:
             drawings = p.get_drawings()
             white_rects = 0
             for d in drawings:
-                fill = d.get("fill")
-                rect = d.get("rect")
+                fill, rect = d.get("fill"), d.get("rect")
                 if fill and rect and len(fill) == 3:
-                    # Pure white/near-white fill covering a small text-sized box
                     if fill[0] > 0.96 and fill[1] > 0.96 and fill[2] > 0.96:
                         if 8 < rect.height < 40 and 15 < rect.width < 250:
                             white_rects += 1
@@ -314,7 +417,6 @@ def audit_pdf_layers(file_bytes: bytes, password: str, mode: str):
         except Exception:
             pass
 
-        # Text Overwrite Detection
         words = p.get_text("words")
         for i in range(len(words) - 1):
             w1, w2 = words[i], words[i+1]
@@ -333,14 +435,32 @@ def audit_pdf_layers(file_bytes: bytes, password: str, mode: str):
 
     up = text_all.upper()
     if mode == "bank":
-        ifsc = re.findall(r'\b[A-Z]{4}0[A-Z0-9]{6}\b', up)
+        ifsc_list = re.findall(r'\b[A-Z]{4}0[A-Z0-9]{6}\b', up)
         bank_name = "Commercial Bank"
-        if ifsc:
+        if ifsc_list:
+            code = ifsc_list[0]
             for bn, d in INDIAN_BANKS_PROFILE.items():
-                if d["ifsc_prefix"] == ifsc[0][:4]:
+                if d["ifsc_prefix"] == code[:4]:
                     bank_name = bn
                     break
-        cls = {"type": f"{bank_name} Statement", "authority": "RBI Regulated Bank", "identifier": f"IFSC: {ifsc[0]}" if ifsc else "Bank Ledger"}
+            # Live IFSC Verification
+            ifsc_info = verify_ifsc_live(code)
+            if ifsc_info.get("valid") is True:
+                notes.append(f"Live IFSC Verified: {ifsc_info['bank']} — {ifsc_info['branch']}, {ifsc_info['city']}")
+            elif ifsc_info.get("valid") is False:
+                flags.append(ifsc_info["error"])
+                risk += 50
+
+        # Bank Math Reconciliation
+        if not is_analog:
+            mismatches, checked = audit_bank_math(doc)
+            if mismatches:
+                flags.extend(mismatches)
+                risk += 35
+            elif checked > 0:
+                notes.append(f"Ledger Math Check: {checked} transaction row(s) balanced cleanly.")
+
+        cls = {"type": f"{bank_name} Statement", "authority": "RBI Regulated Bank", "identifier": f"IFSC: {ifsc_list[0]}" if ifsc_list else "Bank Ledger"}
     else:
         doc_kind = "HR / Employment Document"
         if "OFFER LETTER" in up or "OFFER OF EMPLOYMENT" in up: doc_kind = "Job Offer Letter"
@@ -380,6 +500,9 @@ def verify_document(payload: DocPayload):
             qr = decode_qr_codes(p0_bytes)
             if qr:
                 notes.append(f"QR Code Decoded (Page 1): {qr[0]}")
+            is_cloned, clone_pairs = detect_clone_stamp_orb(p0_bytes)
+            if is_cloned:
+                notes.append(f"ORB Clone Detection (Page 1): {clone_pairs} repeating feature clusters (check stamps/signatures).")
     else:
         flags, notes, risk, is_analog = audit_image_layers(file_bytes, payload.mode)
         origin = extract_origin(file_bytes, False)
